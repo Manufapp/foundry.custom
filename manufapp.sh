@@ -462,31 +462,18 @@ ensure_docker_access() {
 # aws commands the script calls itself do not. Only sets vars not already present in
 # the environment (explicit env-var overrides on the command line still win).
 load_aws_env() {
+  for var in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_PROFILE; do
+    local val
+    val=$(get_env "$var" "")
+    if [ -n "$val" ] && [ -z "${!var:-}" ]; then
+      export "$var=$val"
+    fi
+  done
   # AWS CLI uses AWS_DEFAULT_REGION; .env.server stores it as AWS_REGION.
   if [ -z "${AWS_DEFAULT_REGION:-}" ]; then
     local region
     region=$(get_env AWS_REGION "")
     [ -n "$region" ] && export AWS_DEFAULT_REGION="$region"
-  fi
-
-  # Assume the configured IAM role and export short-lived STS credentials into the
-  # shell so docker compose can pass them to containers via ${AWS_ACCESS_KEY_ID:-} etc.
-  # The host's own credentials (instance profile, aws configure, or caller-injected STS
-  # tokens) are used to call sts:AssumeRole — only AWS_ROLE_ARN needs to be in .env.server.
-  local role_arn
-  role_arn=$(get_env AWS_ROLE_ARN "")
-  if [ -n "$role_arn" ]; then
-    echo "Assuming IAM role ${role_arn}..."
-    local creds
-    creds=$(aws sts assume-role \
-      --role-arn "$role_arn" \
-      --role-session-name "manufapp-custom" \
-      --query "Credentials.[AccessKeyId,SecretAccessKey,SessionToken,Expiration]" \
-      --output text) || { echo "ERROR: sts:AssumeRole failed — check that the host has sts:AssumeRole on ${role_arn}." >&2; exit 1; }
-    export AWS_ACCESS_KEY_ID=$(echo "$creds" | awk '{print $1}')
-    export AWS_SECRET_ACCESS_KEY=$(echo "$creds" | awk '{print $2}')
-    export AWS_SESSION_TOKEN=$(echo "$creds" | awk '{print $3}')
-    echo "  Credentials valid until $(echo "$creds" | awk '{print $4}')"
   fi
 }
 

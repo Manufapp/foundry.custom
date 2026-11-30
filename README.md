@@ -43,7 +43,7 @@ git clone https://github.com/Manufapp/foundry.custom.git
 ## Prerequisites
 
 1. **Docker + Docker Compose** on the target host.
-2. **AWS access** — credentials the host can use to call `aws sts get-caller-identity` and `sts:AssumeRole`. An EC2 instance profile is the simplest way to satisfy this with no keys on disk. `manufapp.sh start` assumes the IAM role in `AWS_ROLE_ARN` (from `.env.server`) and passes the resulting short-lived STS tokens into the containers.
+2. **AWS CLI configured** with ECR pull access (`aws sts get-caller-identity` should work) — needed to `docker login` to ECR before pulling images.
 3. **PostgreSQL already running on the host**, reachable from containers via
    `host.docker.internal` (wired up via `extra_hosts: host-gateway` in the compose
    file — no extra config needed on modern Docker), with the `DB_NAME`/`DB_USER`
@@ -61,8 +61,7 @@ unless already running as root:
 Specifically, `setup`:
 - Installs Docker Engine + the Compose plugin, and AWS CLI v2, if missing.
 - Runs `aws configure` (interactive) if `aws sts get-caller-identity` doesn't
-  already succeed — skipped if credentials are already set up (e.g. an EC2 instance
-  profile is attached).
+  already succeed — skipped if credentials are already set up.
 - Installs PostgreSQL, if missing (`psql` not already on `PATH`).
 - Creates the `DB_USER` role and `DB_NAME` database (reading both from
   `.env.server` if it already exists, else defaulting to `caretaker`/`manufapp` —
@@ -93,8 +92,7 @@ Key variables in `.env.server`:
 | `ENV_NAME` | `local` \| `dev` \| `production` — controls Django settings branching (`foundry/settings.py`). **This matters a lot here — see the warning below.** |
 | `DJANGO_SECRET_KEY` | Must match what the image was built expecting. |
 | `DB_HOST`/`DB_NAME`/`DB_USER`/`DB_PASSWORD`/`DB_PORT` | Bare-metal Postgres connection info. |
-| `AWS_ROLE_ARN` | ARN of the IAM role to assume for AWS service access (S3, SQS, etc.). `manufapp.sh start` calls `sts:AssumeRole` with the host's existing credentials (EC2 instance profile or `aws configure`) and passes the short-lived STS tokens into the containers — no long-lived keys stored anywhere. |
-| `AWS_DEFAULT_REGION` | Region for AWS services (S3, SQS, ECR). |
+| `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`/`AWS_DEFAULT_REGION`/`AWS_PROFILE` | Only needed if this environment uses S3 (documents, audit logs, etc.). The compose file mounts the host's `~/.aws` read-only into `django`/`celery`/`celery-beat` and points `AWS_SHARED_CREDENTIALS_FILE`/`AWS_CONFIG_FILE` at it, so **the profile from `./manufapp.sh setup`'s `aws configure` step (or one you ran yourself) is used automatically** — leave the keys blank and, if needed, set only `AWS_PROFILE` (defaults to `default`) to pick a non-default named profile. Set `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` explicitly only if this container needs a *different* identity than the host's own profile — they take priority over the mounted one when set. |
 
 > **`ENV_NAME=production` warning:** `foundry/settings.py` ties `SECURE_SSL_REDIRECT`
 > (and `SESSION_COOKIE_SECURE`/`CSRF_COOKIE_SECURE`) directly to `DEBUG=False`, which

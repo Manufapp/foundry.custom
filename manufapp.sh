@@ -469,10 +469,14 @@ load_aws_env() {
     [ -n "$region" ] && export AWS_DEFAULT_REGION="$region"
   fi
 
-  # Assume the configured IAM role and export short-lived STS credentials into the
-  # shell so docker compose can pass them to containers via ${AWS_ACCESS_KEY_ID:-} etc.
-  # The host's own credentials (instance profile, aws configure, or caller-injected STS
-  # tokens) are used to call sts:AssumeRole — only AWS_ROLE_ARN needs to be in .env.server.
+  # Fetch credentials and export them so docker compose passes them to containers.
+  #
+  # Two modes (pick one in .env.server):
+  #   AWS_ROLE_ARN set   — sts:AssumeRole using whatever the host's credential chain
+  #                        provides (instance profile, aws configure, CI-injected tokens).
+  #   AWS_ROLE_ARN unset — read the EC2 instance profile directly from IMDS; no access
+  #                        keys or assume-role needed. The host can always reach IMDS
+  #                        (169.254.169.254) even when Docker containers cannot.
   local role_arn
   role_arn=$(get_env AWS_ROLE_ARN "")
   if [ -n "$role_arn" ]; then
@@ -487,6 +491,27 @@ load_aws_env() {
     export AWS_SECRET_ACCESS_KEY=$(echo "$creds" | awk '{print $2}')
     export AWS_SESSION_TOKEN=$(echo "$creds" | awk '{print $3}')
     echo "  Credentials valid until $(echo "$creds" | awk '{print $4}')"
+  else
+    # No explicit role — pull credentials from the EC2 instance profile via IMDSv2.
+    local imds_token profile_name creds_json
+    imds_token=$(curl -s --max-time 2 -X PUT "http://169.254.169.254/latest/api/token" \
+      -H "X-aws-ec2-metadata-token-ttl-seconds: 21600" 2>/dev/null)
+    if [ -n "$imds_token" ]; then
+      profile_name=$(curl -s --max-time 2 \
+        -H "X-aws-ec2-metadata-token: $imds_token" \
+        "http://169.254.169.254/latest/meta-data/iam/security-credentials/" 2>/dev/null)
+      if [ -n "$profile_name" ]; then
+        echo "Using EC2 instance profile: ${profile_name}"
+        creds_json=$(curl -s --max-time 5 \
+          -H "X-aws-ec2-metadata-token: $imds_token" \
+          "http://169.254.169.254/latest/meta-data/iam/security-credentials/${profile_name}")
+        export AWS_ACCESS_KEY_ID=$(echo "$creds_json" | python3 -c "import sys,json; print(json.load(sys.stdin)['AccessKeyId'])")
+        export AWS_SECRET_ACCESS_KEY=$(echo "$creds_json" | python3 -c "import sys,json; print(json.load(sys.stdin)['SecretAccessKey'])")
+        export AWS_SESSION_TOKEN=$(echo "$creds_json" | python3 -c "import sys,json; print(json.load(sys.stdin)['Token'])")
+      else
+        echo "WARN: no instance profile found on IMDS — AWS calls from containers may fail." >&2
+      fi
+    fi
   fi
 }
 

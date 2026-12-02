@@ -26,6 +26,9 @@ x-django-image: &django-image
 
 x-django-env: &django-env
   ENV_NAME: ${ENV_NAME:-production}
+  STACK: ${STACK:-AWS}
+  DEPLOY_PLATFORM: ${DEPLOY_PLATFORM:-aws}
+  STORAGE_ROOT: ${STORAGE_ROOT:-/tmp/foundry}
   DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY}
   DB_HOST: ${DB_HOST:-host.docker.internal}
   DB_NAME: ${DB_NAME:-manufapp}
@@ -44,10 +47,14 @@ x-django-env: &django-env
   # Explicit keys still win if set (boto3's credential chain checks env vars before the
   # shared credentials file) - leave blank to fall back to the host's `aws configure`
   # profile, mounted read-only below via *aws-creds-volume.
+  # AWS_PROFILE is intentionally absent here. When the env var is not set at all,
+  # botocore treats the profile as "not explicitly requested" and silently returns {}
+  # on a missing config file rather than raising ProfileNotFound. If you need profile-
+  # based auth (not using explicit keys above), set AWS_PROFILE=default in .env.server.
+  # STACK=CUSTOM deployments should not set AWS_PROFILE.
   AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
   AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
   AWS_DEFAULT_REGION: ${AWS_REGION:-ap-south-1}
-  AWS_PROFILE: ${AWS_PROFILE:-default}
   AWS_SHARED_CREDENTIALS_FILE: /aws-creds/credentials
   AWS_CONFIG_FILE: /aws-creds/config
 

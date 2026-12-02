@@ -488,7 +488,7 @@ case "$cmd" in
     fi
     load_aws_env
     ensure_local_postgres
-    aws ecr get-login-password --region "${AWS_REGION:-ap-south-1}" \
+    aws ecr get-login-password --region "${AWS_REGION:-ap-south-1}" --profile build \
       | docker login --username AWS --password-stdin "${AWS_ACCOUNT_ID:-002429227764}.dkr.ecr.${AWS_REGION:-ap-south-1}.amazonaws.com"
     "${COMPOSE[@]}" pull
     "${COMPOSE[@]}" up -d

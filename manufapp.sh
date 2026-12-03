@@ -6,13 +6,22 @@
 #   ./manufapp.sh setup     # Ubuntu only - install/configure Docker, AWS CLI v2 + credentials, Postgres
 #   IMAGE_TAG_FE=1.39.0 IMAGE_TAG_BE=v1.39.0 ./manufapp.sh start     # aws ecr login, pull those image tags, up -d
 #   ./manufapp.sh stop      # down
-#   IMAGE_TAG_FE=1.39.0 IMAGE_TAG_BE=v1.39.0 ./manufapp.sh restart   # stop, then start
+#   IMAGE_TAG_FE=1.39.0 IMAGE_TAG_BE=v1.39.0 ./manufapp.sh restart   # full stop + start (requires both tags)
+#   ./manufapp.sh restart react [django] [celery] [celery-beat] [nginx] [redis]
+#                           # restart one or more named services without touching the others
+#                           # services: react  django  celery  celery-beat  nginx  redis
+#                           # if IMAGE_TAG_FE is set when restarting react, pulls the new image first
+#                           # if IMAGE_TAG_BE is set when restarting django/celery/celery-beat, pulls first
 #   ./manufapp.sh status    # docker compose ps
+#   ./manufapp.sh record-version   # re-record running versions for the infra versions page
+#                                  # (start does this itself; use after a manual `compose up`)
 #   ./manufapp.sh logs [service...]   # follow logs, all services or the ones named
+#   ./manufapp.sh restore <drive-link|file> [--yes|--no-backup|--keep-files]
+#                           # replace the DB with a company_dump.sh dump - see restore_dump.sh
 #   ./manufapp.sh remove    # undo setup - tears down the stack, asks before touching
 #                           # Postgres data or uninstalling Docker/AWS CLI/Postgres itself
 #
-# IMAGE_TAG_FE/IMAGE_TAG_BE are required env vars for start/restart - passed on the
+# IMAGE_TAG_FE/IMAGE_TAG_BE are required env vars for start and full restart - passed on the
 # command line (not read from .env.server), so the image versions actually running
 # are always an explicit, visible part of the command.
 
@@ -24,9 +33,11 @@ ENV_FILE=.env.server
 COMPOSE_FILE=docker-compose.server.yml
 
 usage() {
-  echo "Usage: $0 {setup|start|stop|restart|status|logs [service...]|remove}" >&2
-  echo "  start/restart also need IMAGE_TAG_FE/IMAGE_TAG_BE set, e.g.:" >&2
+  echo "Usage: $0 {setup|start|stop|restart [service...]|status|logs [service...]|record-version|restore <drive-link|file>|remove}" >&2
+  echo "  start/full restart need IMAGE_TAG_FE/IMAGE_TAG_BE set, e.g.:" >&2
   echo "  IMAGE_TAG_FE=1.39.0 IMAGE_TAG_BE=v1.39.0 $0 start" >&2
+  echo "  Services for partial restart: react  django  celery  celery-beat  nginx  redis" >&2
+  echo "  e.g.: $0 restart react django" >&2
   exit 1
 }
 
@@ -39,6 +50,7 @@ confirm() {
   [ "$reply" = "yes" ]
 }
 
+ORIG_ARGS=("$@")
 cmd="${1:-}"
 shift || true
 
@@ -80,6 +92,17 @@ if [ "$cmd" = "setup" ]; then
     $SUDO apt-get update
     $SUDO apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
     $SUDO systemctl enable --now docker
+  fi
+
+  # Add the current user to the docker group so they don't need sudo for docker commands.
+  # Group membership takes effect on next login; subsequent ./manufapp.sh calls re-exec
+  # automatically under the group without requiring a logout (see ensure_docker_access).
+  if id -nG 2>/dev/null | tr ' ' '\n' | grep -qx docker; then
+    echo "$USER already in docker group, skipping."
+  else
+    echo "Adding $USER to the docker group..."
+    $SUDO usermod -aG docker "$USER"
+    echo "  (membership active on next login — ./manufapp.sh start will handle this automatically)"
   fi
 
   if command -v aws >/dev/null 2>&1; then
@@ -280,6 +303,15 @@ ensure_local_postgres() {
   # SUDO prefix above - needed even when we're already root, since the target user differs.
   local PG_PSQL="sudo -u postgres psql"
 
+  # Non-interactive runs (e.g. the Jenkins deploy job over ssh, no TTY) can't answer a sudo
+  # password prompt, and under pipefail the `sudo find` below would abort the whole start
+  # silently. This provisioning is idempotent setup that's already done on an existing
+  # server, so skip it rather than fail; run `./manufapp.sh start` interactively to apply it.
+  if [ -n "$SUDO" ] && ! sudo -n true 2>/dev/null; then
+    echo "sudo needs a password (non-interactive) - skipping local Postgres provisioning." >&2
+    return 0
+  fi
+
   local pg_conf pg_hba
   pg_conf=$($SUDO find /etc/postgresql -maxdepth 3 -name postgresql.conf 2>/dev/null | sort -V | tail -1)
   if [ -z "$pg_conf" ]; then
@@ -356,22 +388,96 @@ ensure_local_postgres() {
   $PG_PSQL -v ON_ERROR_STOP=1 -d "$DB_NAME" -c "CREATE EXTENSION IF NOT EXISTS pg_trgm;" >/dev/null
 }
 
-# nginx is the single entry point (port 80, see README "Why nginx") - print what to
-# actually type into a browser instead of leaving that as a guess after `up -d`.
+# nginx is the single entry point (see README "Why nginx") - print what to actually
+# type into a browser instead of leaving that as a guess after `up -d`.
 print_access_urls() {
+  local port
+  port=$(get_env NGINX_PORT 80)
+  local port_suffix=""
+  [ "$port" != "80" ] && port_suffix=":$port"
+
   echo
-  echo "App is served through nginx on port 80. Access it at:"
+  echo "App is served through nginx on port ${port}. Access it at:"
   local local_ip public_ip
   local_ip=$(hostname -I 2>/dev/null | awk '{print $1}')
-  [ -n "$local_ip" ] && echo "  http://$local_ip   (same network/VPN as this server)"
+  [ -n "$local_ip" ] && echo "  http://${local_ip}${port_suffix}   (same network/VPN as this server)"
   # Best-effort only - times out fast and is silently skipped if this box has no
   # internet egress or the lookup service is unreachable.
   public_ip=$(curl -fsSL --max-time 3 https://api.ipify.org 2>/dev/null || true)
   if [ -n "$public_ip" ] && [ "$public_ip" != "$local_ip" ]; then
-    echo "  http://$public_ip   (public internet - only reachable if this host's firewall/router forwards port 80 to it)"
+    echo "  http://${public_ip}${port_suffix}   (public internet - only reachable if this host's firewall/router forwards port ${port} to it)"
   fi
   echo "  (or any hostname/DNS record you've pointed at this server)"
 }
+
+# Records the running BE/FE image versions in Firestore platform_versions/$SERVER_NAME, which
+# the infra "Deployed versions" page lists next to every cloud server (this box can't be
+# polled from outside). The writer runs inside the django container, which already carries
+# the Firebase key - so nothing extra is needed on this host. Re-recording an unchanged
+# version is a no-op, so this is safe after any start/restart or a manual `compose up`.
+record_version() {
+  local server be fe service version
+  server=$(get_env SERVER_NAME "")
+  if [ -z "$server" ]; then
+    echo "SERVER_NAME is not set in $ENV_FILE - skipping version record for the infra versions page."
+    return 0
+  fi
+  be=$(docker inspect -f '{{.Config.Image}}' manufapp-django 2>/dev/null | sed 's/.*://')
+  fe=$(docker inspect -f '{{.Config.Image}}' manufapp-react 2>/dev/null | sed 's/.*://')
+  for service in be fe; do
+    if [ "$service" = be ]; then version=$be; else version=$fe; fi
+    [ -n "$version" ] || { echo "WARN: no running $service container - not recording its version."; continue; }
+    docker exec -e DEPLOY_PLATFORM=onprem -e DEPLOYED_BY="${SUDO_USER:-${USER:-}}" manufapp-django \
+      python scripts/write_firebase_version.py "$service" "$version" "$server" \
+      || echo "WARN: could not record $service=$version in Firestore - the deploy itself is fine."
+  done
+}
+
+# If the Docker socket is inaccessible (e.g., this session predates docker group
+# membership added by setup), add the user to the group if needed and re-exec
+# under it — no logout required.
+ensure_docker_access() {
+  docker info >/dev/null 2>&1 && return 0
+
+  if ! id -nG 2>/dev/null | tr ' ' '\n' | grep -qx docker; then
+    echo "Adding $USER to the docker group..."
+    sudo usermod -aG docker "$USER"
+  fi
+
+  if command -v sg >/dev/null 2>&1; then
+    echo "Re-launching under the docker group (no logout needed)..."
+    exec sg docker -c "$(printf '%q ' "$BASH_SOURCE" "${ORIG_ARGS[@]}")"
+  elif command -v sudo >/dev/null 2>&1; then
+    echo "Re-launching via sudo to reach the Docker socket..."
+    exec sudo -E -g docker -- "$BASH_SOURCE" "${ORIG_ARGS[@]}"
+  else
+    echo "Cannot reach the Docker socket." >&2
+    echo "  Run: sudo usermod -aG docker \$USER  then log out and back in." >&2
+    exit 1
+  fi
+}
+
+# Export AWS credential vars from .env.server into the shell environment so the aws
+# CLI picks them up directly. docker compose receives the file via --env-file, but
+# aws commands the script calls itself do not. Only sets vars not already present in
+# the environment (explicit env-var overrides on the command line still win).
+load_aws_env() {
+  for var in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_PROFILE; do
+    local val
+    val=$(get_env "$var" "")
+    if [ -n "$val" ] && [ -z "${!var:-}" ]; then
+      export "$var=$val"
+    fi
+  done
+  # AWS CLI uses AWS_DEFAULT_REGION; .env.server stores it as AWS_REGION.
+  if [ -z "${AWS_DEFAULT_REGION:-}" ]; then
+    local region
+    region=$(get_env AWS_REGION "")
+    [ -n "$region" ] && export AWS_DEFAULT_REGION="$region"
+  fi
+}
+
+ensure_docker_access
 
 case "$cmd" in
   start)
@@ -380,26 +486,84 @@ case "$cmd" in
       echo "  IMAGE_TAG_FE=1.39.0 IMAGE_TAG_BE=v1.39.0 $0 start" >&2
       exit 1
     fi
+    load_aws_env
     ensure_local_postgres
-    aws ecr get-login-password --region "${AWS_REGION:-ap-south-1}" \
+    aws ecr get-login-password --region "${AWS_REGION:-ap-south-1}" --profile build \
       | docker login --username AWS --password-stdin "${AWS_ACCOUNT_ID:-002429227764}.dkr.ecr.${AWS_REGION:-ap-south-1}.amazonaws.com"
     "${COMPOSE[@]}" pull
     "${COMPOSE[@]}" up -d
     "${COMPOSE[@]}" ps
+    record_version
     print_access_urls
+    ;;
+  record-version)
+    record_version
     ;;
   stop)
     "${COMPOSE[@]}" down
     ;;
   restart)
-    "${COMPOSE[@]}" down
-    "$0" start
+    if [ $# -eq 0 ]; then
+      # Full restart — same behaviour as before, requires both image tags.
+      if [ -z "${IMAGE_TAG_FE:-}" ] || [ -z "${IMAGE_TAG_BE:-}" ]; then
+        echo "Full restart requires IMAGE_TAG_FE and IMAGE_TAG_BE, e.g.:" >&2
+        echo "  IMAGE_TAG_FE=1.39.0 IMAGE_TAG_BE=v1.39.0 $0 restart" >&2
+        exit 1
+      fi
+      "${COMPOSE[@]}" down
+      exec "$0" start
+    fi
+
+    # Selective restart — one or more named services.
+    # Valid services: react  django  celery  celery-beat  nginx  redis
+    # Pull a new image first when the relevant tag env var is set for that service.
+    for svc in "$@"; do
+      case "$svc" in
+        react|django|celery|celery-beat|nginx|redis) ;;
+        *) echo "Unknown service '$svc'. Valid: react  django  celery  celery-beat  nginx  redis" >&2; exit 1 ;;
+      esac
+    done
+
+    # Determine whether we need an ECR pull for any of the requested services.
+    need_pull_fe=0
+    need_pull_be=0
+    for svc in "$@"; do
+      [ "$svc" = "react" ] && [ -n "${IMAGE_TAG_FE:-}" ] && need_pull_fe=1
+      { [ "$svc" = "django" ] || [ "$svc" = "celery" ] || [ "$svc" = "celery-beat" ]; } \
+        && [ -n "${IMAGE_TAG_BE:-}" ] && need_pull_be=1
+    done
+
+    if [ "$need_pull_fe" = "1" ] || [ "$need_pull_be" = "1" ]; then
+      load_aws_env
+      aws ecr get-login-password --region "${AWS_REGION:-ap-south-1}" \
+        | docker login --username AWS --password-stdin "${AWS_ACCOUNT_ID:-002429227764}.dkr.ecr.${AWS_REGION:-ap-south-1}.amazonaws.com"
+    fi
+
+    for svc in "$@"; do
+      pull_this=0
+      { [ "$svc" = "react" ] && [ "$need_pull_fe" = "1" ]; } && pull_this=1
+      { [ "$svc" = "django" ] || [ "$svc" = "celery" ] || [ "$svc" = "celery-beat" ]; } \
+        && [ "$need_pull_be" = "1" ] && pull_this=1
+
+      if [ "$pull_this" = "1" ]; then
+        echo "Pulling new image for $svc..."
+        "${COMPOSE[@]}" pull "$svc"
+        "${COMPOSE[@]}" up -d --no-deps "$svc"
+      else
+        echo "Restarting $svc..."
+        "${COMPOSE[@]}" restart "$svc"
+      fi
+    done
+    "${COMPOSE[@]}" ps
     ;;
   status)
     "${COMPOSE[@]}" ps
     ;;
   logs)
     "${COMPOSE[@]}" logs -f --tail 200 "$@"
+    ;;
+  restore)
+    exec ./restore_dump.sh "$@"
     ;;
   *)
     usage

@@ -151,8 +151,70 @@ IMAGE_TAG_FE=1.39.0 IMAGE_TAG_BE=v1.39.0 ./manufapp.sh restart   # stop, then st
 ./manufapp.sh status     # docker compose ps
 ./manufapp.sh logs [service...]   # follow logs — all services, or just the ones named
                                    # e.g. ./manufapp.sh logs django celery
+./manufapp.sh record-version   # record the running BE/FE versions (start does this itself)
+./manufapp.sh restore <drive-link|file>   # replace the DB with a company dump - see below
 ./manufapp.sh remove     # undo setup - see "Removing it" below
 ```
+
+`start` records the running BE/FE image versions and deploy time in Firestore
+`platform_versions/<SERVER_NAME>`. That feeds the in-app App Versions drawer and the infra
+"Deployed versions" page (`infra/server-control` in the foundry superproject), which lists every
+server in one place. Set `SERVER_NAME` (e.g. `ambrane`) in `.env.server` once per box. If you
+deploy with raw `docker compose ... up -d` instead of `start`, run `./manufapp.sh record-version`
+afterwards.
+
+### Restoring a company dump
+
+`restore_dump.sh` is one self-contained script that loads a company dump (made by
+foundry.django's `company_dump.sh`) from Google Drive into the database of the server
+you're logged in to. The app must already be deployed and running: it doesn't deploy,
+build or migrate anything. It replaces the data in the existing database, using the
+schema the running backend created, and reads the DB credentials from the running
+`manufapp-django` container, so it works from any folder.
+
+1. Upload the dump to Google Drive (`.sql`, or `.sql.gz` / `.zip` to make it smaller).
+   Share → General access → **Anyone with the link** (Viewer), copy the link.
+2. On the server, either paste the link into `DRIVE_LINK` at the top of the script and run
+   it with no arguments, or pass the link:
+   ```bash
+   ./restore_dump.sh                      # uses DRIVE_LINK from the top of the script
+   ./restore_dump.sh 'https://drive.google.com/file/d/<id>/view?usp=sharing'
+   ./manufapp.sh restore '<link>'         # same thing through the wrapper
+   ```
+   It shows the companies in the dump and what the DB holds now, and only continues
+   after you type `yes`. Keep `DRIVE_LINK` as the placeholder in this repo — it's public.
+3. Turn link sharing off again; the dump holds customer data.
+
+What it does: downloads and checks the dump is complete, backs up the current DB to
+`~/manufapp-restore/backups/`, reads model field defaults from the running backend,
+stops `celery-beat`/`celery`/`django` for the load (about a minute), empties the data
+tables and loads the dump fitted to the deployed schema (drops columns this backend
+doesn't have, fills columns newer than the dump with model defaults, applies the dump's
+tag/user fix-up footer, resets sequences), checks every table's row count against the
+dump, then starts the containers again and restarts nginx.
+
+| Option | |
+|---|---|
+| `/path/to/dump.sql[.gz\|.zip]` | use a file already on the server instead of a Drive link |
+| `--yes` | don't prompt |
+| `--no-backup` | skip the pre-restore backup |
+| `--keep-files` | keep the downloaded/prepared dump in `~/manufapp-restore/work/` |
+| `--rollback ~/manufapp-restore/backups/pre_restore_....dump` | put the backed-up database back |
+
+`./restore_dump.sh --help` shows the whole sequence with examples, including the
+`company_dump.sh` step (foundry.django, `gc-uat` branch). On a server installed before
+this script existed, fetch just this file instead of re-running `install.sh`:
+```bash
+curl -fsSL https://raw.githubusercontent.com/Manufapp/foundry.custom/dev/restore_dump.sh -o restore_dump.sh && chmod +x restore_dump.sh
+```
+
+Logs from the last run are in `~/manufapp-restore/work/` (`prepare.log`,
+`import_errors.log`). A table listed as a row-count mismatch at the end failed to load
+as a whole; its error is in `import_errors.log`.
+
+Known gap in `company_dump.sh`: system roles/departments (`company_id IS NULL`) aren't
+dumped, so users pointing at a source DB's system role can make the employees API
+return "N is not a valid Role" until they're remapped.
 
 ### Removing it
 

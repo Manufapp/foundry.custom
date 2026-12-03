@@ -28,7 +28,11 @@ x-django-env: &django-env
   ENV_NAME: ${ENV_NAME:-production}
   STACK: ${STACK:-AWS}
   DEPLOY_PLATFORM: ${DEPLOY_PLATFORM:-aws}
-  STORAGE_ROOT: ${STORAGE_ROOT:-/tmp/foundry}
+  # Uploaded files (DMS documents, attachments) when STACK != AWS. Fixed in-container path,
+  # always backed by the host folder HOST_STORAGE_DIR (see *app-volumes) - never set this to
+  # a host path in .env.server: anything not under a mounted volume is lost when the
+  # container is recreated.
+  STORAGE_ROOT: /data/foundry
   DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY}
   DB_HOST: ${DB_HOST:-host.docker.internal}
   DB_NAME: ${DB_NAME:-manufapp}
@@ -66,6 +70,13 @@ x-django-env: &django-env
 x-aws-creds-volume: &aws-creds-volume
   - ${HOME}/.aws:/aws-creds:ro
 
+# Volumes for django/celery/celery-beat: the AWS creds above plus the host folder that holds
+# uploaded files (STORAGE_ROOT=/data/foundry in the container). Files live on the host, so
+# they survive container recreation and can be backed up from HOST_STORAGE_DIR directly.
+x-app-volumes: &app-volumes
+  - ${HOME}/.aws:/aws-creds:ro
+  - ${HOST_STORAGE_DIR:-${HOME}/foundry-storage}:/data/foundry
+
 services:
   redis:
     image: redis:7-alpine
@@ -85,7 +96,7 @@ services:
     restart: unless-stopped
     environment:
       <<: *django-env
-    volumes: *aws-creds-volume
+    volumes: *app-volumes
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:
@@ -120,7 +131,7 @@ services:
     restart: unless-stopped
     environment:
       <<: *django-env
-    volumes: *aws-creds-volume
+    volumes: *app-volumes
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:
@@ -136,7 +147,7 @@ services:
     restart: unless-stopped
     environment:
       <<: *django-env
-    volumes: *aws-creds-volume
+    volumes: *app-volumes
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:

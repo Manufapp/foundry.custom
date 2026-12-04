@@ -62,6 +62,20 @@ x-django-env: &django-env
   AWS_SHARED_CREDENTIALS_FILE: /aws-creds/credentials
   AWS_CONFIG_FILE: /aws-creds/config
 
+  # Central AI service (one foundry.agents + foundry.mcp for every ManufApp server). All blank
+  # by default: an on-prem server only talks to the central service once it has been
+  # registered as a tenant and these are filled in (see .env.server.example). Blank URLs mean
+  # AI chat fails fast instead of silently pointing at a ManufApp-hosted environment.
+  AI_API_URL: ${AI_API_URL:-}
+  AI_WS_URL: ${AI_WS_URL:-}
+  TENANT_ID: ${TENANT_ID:-}
+  TENANT_KID: ${TENANT_KID:-k1}
+  TENANT_PRIVATE_KEY: ${TENANT_PRIVATE_KEY:-}
+  CENTRAL_PUBLIC_KEY: ${CENTRAL_PUBLIC_KEY:-}
+  CENTRAL_KID: ${CENTRAL_KID:-c1}
+  PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-}
+  LEGACY_INTERNAL_KEY_ENABLED: ${LEGACY_INTERNAL_KEY_ENABLED:-1}
+
 # The host's ~/.aws (populated by `./manufapp.sh setup`'s `aws configure` step) mounted
 # read-only, so boto3 in the container can use that profile without AWS_ACCESS_KEY_ID/
 # AWS_SECRET_ACCESS_KEY ever needing to live in .env.server. AWS_SHARED_CREDENTIALS_FILE/

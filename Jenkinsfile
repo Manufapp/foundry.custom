@@ -1,6 +1,12 @@
 // Deploys FE/BE image versions to an on-prem customer server over SSH.
-// Equivalent to logging in and running:
-//   cd <dir> && ./manufapp.sh stop && IMAGE_TAG_FE=<fe> IMAGE_TAG_BE=<be> ./manufapp.sh start
+// Two modes per customer:
+//   manufapp (default): log in and run
+//       cd <dir> && ./manufapp.sh stop && IMAGE_TAG_FE=<fe> IMAGE_TAG_BE=<be> ./manufapp.sh start
+//     The box does its own ECR login with its own AWS credentials.
+//   compose: Jenkins gets an ECR token with its own AWS role, runs `docker login` on the box,
+//     copies deploy_compose.sh there and runs it (DB dump, pull, rolling `compose up -d`,
+//     nginx restart, smoke test). No AWS credentials needed on the box, and manufapp.sh's
+//     Postgres provisioning is never run.
 //
 // Jenkins job: foundry-custom-deploy (Pipeline script from SCM, branch dev).
 // Per-customer SSH private keys are Jenkins "SSH Username with private key" credentials
@@ -20,13 +26,24 @@ def CUSTOMERS = [
         host: '139.5.198.14', port: '22', user: 'productionserver', dir: '~/foundry.custom',
         credId: 'onprem-salasar-ssh'
     ],
+    // Ravin Cables (ravin.manuf.app). The customer firewall allowlists only the Jenkins IP
+    // 34.180.44.239 (sales-api-server) for SSH. The box has no usable AWS key, and
+    // `manufapp.sh start` broke Postgres there on 2026-12-03, hence compose mode.
+    ravin: [
+        host: '136.233.50.122', port: '22', user: 'appadmin', dir: '~/foundry.custom',
+        credId: 'onprem-ravin-ssh',
+        mode: 'compose', ecrAccount: '764832317227', ecrProfile: 'qa'
+    ],
 ]
+
+def ECR_REGION = 'ap-south-1'
+def SSH_OPTS = '-o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 -o ConnectTimeout=30'
 
 pipeline {
     agent any
 
     parameters {
-        choice(name: 'CUSTOMER', choices: ['salasar'], description: 'On-prem customer to deploy to (atc/ambrane to be re-enabled once ready)')
+        choice(name: 'CUSTOMER', choices: ['salasar', 'ravin'], description: 'On-prem customer to deploy to (atc/ambrane to be re-enabled once ready)')
         string(name: 'FE_VERSION', defaultValue: '', trim: true, description: 'Frontend image tag, e.g. 1.39.0')
         string(name: 'BE_VERSION', defaultValue: '', trim: true, description: 'Backend image tag, e.g. v1.39.0')
     }
@@ -63,15 +80,29 @@ pipeline {
             steps {
                 script {
                     def cfg = CUSTOMERS[params.CUSTOMER]
+                    def target = "${cfg.user}@${cfg.host}"
                     sshagent(credentials: [cfg.credId]) {
-                        // Single command argument with stdin closed (-n): feeding the script over
-                        // stdin let `docker compose` in `stop` swallow the rest of it, so `start`
-                        // never ran. manufapp.sh start pulls the new images (ECR login + compose pull).
-                        sh """
-                            ssh -n -p ${cfg.port} -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 \
-                                ${cfg.user}@${cfg.host} \
-                                'set -e; cd ${cfg.dir} && ./manufapp.sh stop && IMAGE_TAG_FE=${params.FE_VERSION} IMAGE_TAG_BE=${params.BE_VERSION} ./manufapp.sh start'
-                        """
+                        if (cfg.mode == 'compose') {
+                            def registry = "${cfg.ecrAccount}.dkr.ecr.${ECR_REGION}.amazonaws.com"
+                            // The token goes over the SSH session's stdin, never on a command line.
+                            sh """
+                                set -e
+                                aws --profile ${cfg.ecrProfile} ecr get-login-password --region ${ECR_REGION} \
+                                    | ssh -p ${cfg.port} ${SSH_OPTS} ${target} \
+                                        'docker login --username AWS --password-stdin ${registry}'
+                                scp -P ${cfg.port} ${SSH_OPTS} deploy_compose.sh ${target}:/tmp/manufapp_deploy_compose.sh
+                                ssh -n -p ${cfg.port} ${SSH_OPTS} ${target} \
+                                    'bash /tmp/manufapp_deploy_compose.sh ${cfg.dir} ${params.FE_VERSION} ${params.BE_VERSION}'
+                            """
+                        } else {
+                            // Single command argument with stdin closed (-n): feeding the script over
+                            // stdin let `docker compose` in `stop` swallow the rest of it, so `start`
+                            // never ran. manufapp.sh start pulls the new images (ECR login + compose pull).
+                            sh """
+                                ssh -n -p ${cfg.port} ${SSH_OPTS} ${target} \
+                                    'set -e; cd ${cfg.dir} && ./manufapp.sh stop && IMAGE_TAG_FE=${params.FE_VERSION} IMAGE_TAG_BE=${params.BE_VERSION} ./manufapp.sh start'
+                            """
+                        }
                     }
                 }
             }
@@ -83,7 +114,7 @@ pipeline {
                     def cfg = CUSTOMERS[params.CUSTOMER]
                     sshagent(credentials: [cfg.credId]) {
                         sh """
-                            ssh -n -p ${cfg.port} -o StrictHostKeyChecking=accept-new \
+                            ssh -n -p ${cfg.port} ${SSH_OPTS} \
                                 ${cfg.user}@${cfg.host} 'cd ${cfg.dir} && ./manufapp.sh status'
                         """
                     }

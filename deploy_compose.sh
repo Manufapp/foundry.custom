@@ -24,6 +24,10 @@ export IMAGE_TAG_BE=$3
 
 cd "$APP_DIR"
 ENV_FILE=.env.server
+# Image tags running now, for the automatic rollback below.
+PREV_BE=$(docker inspect -f '{{.Config.Image}}' manufapp-django 2>/dev/null | sed 's/.*://' || true)
+PREV_FE=$(docker inspect -f '{{.Config.Image}}' manufapp-react 2>/dev/null | sed 's/.*://' || true)
+echo "==> Currently running BE=${PREV_BE:-none} FE=${PREV_FE:-none}"
 COMPOSE=(docker compose --env-file "$ENV_FILE" -f docker-compose.server.yml)
 [ -f "$ENV_FILE" ] || { echo "Missing $APP_DIR/$ENV_FILE" >&2; exit 1; }
 
@@ -59,6 +63,28 @@ esac
 echo "==> Pulling FE=$IMAGE_TAG_FE BE=$IMAGE_TAG_BE"
 "${COMPOSE[@]}" pull django celery celery-beat react </dev/null
 
+# Pre-flight in a throwaway container: settings import, DB connection, pending migrations.
+# Catches a missing env var or a broken image before the live django is touched.
+echo "==> Pre-flight: new BE image against this box's env and DB"
+if ! "${COMPOSE[@]}" run --rm --no-deps -T django python manage.py showmigrations core </dev/null >/tmp/manufapp_preflight.log 2>&1; then
+  tail -40 /tmp/manufapp_preflight.log >&2
+  echo "Pre-flight failed - nothing was changed on the live stack." >&2
+  exit 1
+fi
+echo "   pending core migrations: $(grep -c '\[ \]' /tmp/manufapp_preflight.log || true)"
+
+# On any failure after this point, put the previous images back so the site comes up again.
+rollback() {
+  if [ -z "$PREV_BE" ] || [ -z "$PREV_FE" ]; then
+    echo "!! No previous image tags recorded - not rolling back." >&2
+    return
+  fi
+  echo "!! Rolling back to BE=$PREV_BE FE=$PREV_FE" >&2
+  echo "!! Migrations of the new version may already have run; the pre-deploy dump is ${dump:-not taken}." >&2
+  IMAGE_TAG_BE=$PREV_BE IMAGE_TAG_FE=$PREV_FE "${COMPOSE[@]}" up -d </dev/null || true
+  docker restart manufapp-nginx >/dev/null || true
+}
+
 # 3. django first, then wait for it to be healthy (migrations can take many minutes),
 #    then everything else. A plain `up -d` gives up on celery when django is still
 #    migrating past its healthcheck window.
@@ -68,14 +94,21 @@ echo "==> Waiting for django to become healthy (up to 30 min)"
 for i in $(seq 1 360); do
   status=$(docker inspect -f '{{.State.Health.Status}}' manufapp-django 2>/dev/null || echo missing)
   [ "$status" = healthy ] && break
+  # A crash loop never turns healthy - stop waiting instead of sitting out the 30 minutes.
+  restarts=$(docker inspect -f '{{.RestartCount}}' manufapp-django 2>/dev/null || echo 0)
+  if [ "${restarts:-0}" -ge 3 ]; then
+    status="crash-looping (restarted $restarts times)"
+    break
+  fi
   if [ $((i % 12)) -eq 0 ]; then
     echo "   still $status after $((i * 5))s"
   fi
   sleep 5
 done
 if [ "$status" != healthy ]; then
-  echo "django is not healthy ($status). Last logs:" >&2
+  echo "django is not healthy: $status. Last logs:" >&2
   docker logs --tail 80 manufapp-django >&2 || true
+  rollback
   exit 1
 fi
 
@@ -97,6 +130,7 @@ done
 "${COMPOSE[@]}" ps
 if [ "$code" != 200 ]; then
   echo "Smoke test failed: http://127.0.0.1:${port}/api/echo returned $code" >&2
+  rollback
   exit 1
 fi
 echo "==> Deployed FE=$IMAGE_TAG_FE BE=$IMAGE_TAG_BE (api/echo 200)"

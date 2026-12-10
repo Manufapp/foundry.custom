@@ -28,6 +28,9 @@ x-django-env: &django-env
   ENV_NAME: ${ENV_NAME:-production}
   STACK: ${STACK:-AWS}
   DEPLOY_PLATFORM: ${DEPLOY_PLATFORM:-aws}
+  # Required by foundry/settings.py since the manufapp.io client-sdk (1.48.x) - KeyError at import otherwise.
+  AWS_ACCOUNT_ID: ${AWS_ACCOUNT_ID:-002429227764}
+  AWS_REGION: ${AWS_REGION:-ap-south-1}
   # Uploaded files (DMS documents, attachments) when STACK != AWS. Fixed in-container path,
   # always backed by the host folder HOST_STORAGE_DIR (see *app-volumes) - never set this to
   # a host path in .env.server: anything not under a mounted volume is lost when the

@@ -43,7 +43,10 @@ pipeline {
     agent any
 
     parameters {
-        choice(name: 'CUSTOMER', choices: ['salasar', 'ravin'], description: 'On-prem customer to deploy to (atc/ambrane to be re-enabled once ready)')
+        // The first choice is the default. It is a placeholder that fails Validate, so a run
+        // can never deploy to a real customer just because CUSTOMER was left untouched.
+        // (2026-12-10: a Ravin run left on the old default 'salasar' put Ravin's images on Salasar.)
+        choice(name: 'CUSTOMER', choices: ['-- select customer --', 'salasar', 'ravin'], description: 'On-prem customer to deploy to (atc/ambrane to be re-enabled once ready)')
         string(name: 'FE_VERSION', defaultValue: '', trim: true, description: 'Frontend image tag, e.g. 1.39.0')
         string(name: 'BE_VERSION', defaultValue: '', trim: true, description: 'Backend image tag, e.g. v1.39.0')
     }
@@ -69,7 +72,15 @@ pipeline {
                     if (!(params.BE_VERSION ==~ tag)) { error "BE_VERSION '${params.BE_VERSION}' is empty or invalid" }
                     def cfg = CUSTOMERS[params.CUSTOMER]
                     if (cfg == null || cfg.host.startsWith('TODO')) {
-                        error "No host configured for customer '${params.CUSTOMER}' in Jenkinsfile"
+                        error "No customer selected, or no host configured for '${params.CUSTOMER}' in Jenkinsfile"
+                    }
+                    // A tag built for another customer (e.g. v1.48.15-ravin) must not go to this one.
+                    for (ver in [params.FE_VERSION, params.BE_VERSION]) {
+                        for (other in CUSTOMERS.keySet()) {
+                            if (other != params.CUSTOMER && ver.toLowerCase().endsWith('-' + other)) {
+                                error "Version '${ver}' is built for '${other}', not '${params.CUSTOMER}'"
+                            }
+                        }
                     }
                     currentBuild.displayName = "#${env.BUILD_NUMBER} ${params.CUSTOMER} FE=${params.FE_VERSION} BE=${params.BE_VERSION}"
                 }

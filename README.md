@@ -250,6 +250,27 @@ docker compose --env-file .env.server -f docker-compose.server.yml logs -f [serv
 docker compose --env-file .env.server -f docker-compose.server.yml down
 ```
 
+### Deploying from Jenkins
+
+Jenkins job `foundry-custom-deploy` (on sales-api-server, `Jenkinsfile` here, branch `dev`)
+takes `CUSTOMER`, `FE_VERSION` and `BE_VERSION`. Its SSH key for each customer is a Jenkins
+credential (`onprem-<customer>-ssh`), and the customer's firewall has to allow SSH from the
+Jenkins IP **34.180.44.239**. A customer runs in one of two modes, set in `CUSTOMERS` in the
+`Jenkinsfile`:
+
+- **manufapp** (default): `./manufapp.sh stop` then `start` on the box. The box logs in to
+  ECR with its own AWS credentials.
+- **compose** (used for Ravin): Jenkins gets an ECR token with its own AWS role, runs
+  `docker login` on the box, then runs [`deploy_compose.sh`](deploy_compose.sh) there. That
+  script dumps the DB to `~/backups/pre_deploy_<be>_<ts>.dump` (keeps the 10 newest), pulls
+  only the app images, starts django and waits until it is healthy, then starts the rest,
+  restarts nginx and checks `/api/echo`. It never runs `down`, needs no AWS key on the box
+  and never touches the Postgres config.
+
+To add a customer: create the key pair, put the public key in the box user's
+`~/.ssh/authorized_keys`, add the private key to Jenkins as an "SSH Username with private key"
+credential, then add an entry to `CUSTOMERS` and to the `CUSTOMER` choices.
+
 ## Notes / gotchas
 
 - **First boot is slow.** `django`'s startup (`migrate` + `uvicorn` import) can take

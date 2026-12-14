@@ -45,6 +45,10 @@ x-django-env: &django-env
   # AI agents service endpoints - blank falls back to foundry/settings.py defaults.
   AI_API_URL: ${AI_API_URL:-}
   AI_WS_URL: ${AI_WS_URL:-}
+  # Where celery reaches the API for queued integration calls (process_integration_call).
+  # celery runs in its own container, so the BE default http://localhost:8000 is the worker
+  # itself (Connection refused) - point it at the django service instead.
+  INTERNAL_API_BASE_URL: ${INTERNAL_API_BASE_URL:-http://django:8000}
   CELERY_BROKER_URL: redis://redis:6379/0
   CELERY_RESULT_BACKEND: redis://redis:6379/0
   PYTHONUNBUFFERED: 1

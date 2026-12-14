@@ -12,15 +12,20 @@
 // Per-customer SSH private keys are Jenkins "SSH Username with private key" credentials
 // whose IDs are listed in CUSTOMERS below.
 
-// TODO: fill in real values per customer before the first run.
 def CUSTOMERS = [
+    // ATC / Alisha (atc.manuf.app, via CloudFront to :8521). Compose mode: the box's AWS key
+    // belongs to the old account (deleted 2026-11-28), so it cannot log in to ECR itself, and
+    // manufapp.sh start needs a sudo password and rewrites the Postgres listen_addresses.
     atc: [
-        host: 'TODO-atc-host', port: '22', user: 'TODO', dir: '~/foundry.custom',
-        credId: 'onprem-atc-ssh'
+        host: '14.96.50.30', port: '22', user: 'linux', dir: '~/foundry.custom',
+        credId: 'onprem-atc-ssh',
+        mode: 'compose', ecrAccount: '764832317227', ecrProfile: 'qa'
     ],
+    // Ambrane ("mRain"). SSH on a non-standard port. Compose mode for the same reasons as ATC.
     ambrane: [
-        host: 'TODO-ambrane-host', port: '22', user: 'TODO', dir: '~/foundry.custom',
-        credId: 'onprem-ambrane-ssh'
+        host: '163.128.209.38', port: '56767', user: 'root', dir: '~/foundry.custom',
+        credId: 'onprem-ambrane-ssh',
+        mode: 'compose', ecrAccount: '764832317227', ecrProfile: 'qa'
     ],
     salasar: [
         host: '139.5.198.14', port: '22', user: 'productionserver', dir: '~/foundry.custom',
@@ -46,7 +51,7 @@ pipeline {
         // The first choice is the default. It is a placeholder that fails Validate, so a run
         // can never deploy to a real customer just because CUSTOMER was left untouched.
         // (2026-12-10: a Ravin run left on the old default 'salasar' put Ravin's images on Salasar.)
-        choice(name: 'CUSTOMER', choices: ['-- select customer --', 'salasar', 'ravin'], description: 'On-prem customer to deploy to (atc/ambrane to be re-enabled once ready)')
+        choice(name: 'CUSTOMER', choices: ['-- select customer --', 'salasar', 'ravin', 'atc', 'ambrane'], description: 'On-prem customer to deploy to')
         string(name: 'FE_VERSION', defaultValue: '', trim: true, description: 'Frontend image tag, e.g. 1.39.0')
         string(name: 'BE_VERSION', defaultValue: '', trim: true, description: 'Backend image tag, e.g. v1.39.0')
     }

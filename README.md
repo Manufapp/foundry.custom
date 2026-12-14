@@ -260,7 +260,7 @@ Jenkins IP **34.180.44.239**. A customer runs in one of two modes, set in `CUSTO
 
 - **manufapp** (default): `./manufapp.sh stop` then `start` on the box. The box logs in to
   ECR with its own AWS credentials.
-- **compose** (used for Ravin): Jenkins gets an ECR token with its own AWS role, runs
+- **compose** (used for Ravin, ATC and Ambrane): Jenkins gets an ECR token with its own AWS role, runs
   `docker login` on the box, then runs [`deploy_compose.sh`](deploy_compose.sh) there. That
   script dumps the DB to `~/backups/pre_deploy_<be>_<ts>.dump` (keeps the 10 newest), pulls
   only the app images, starts django and waits until it is healthy, then starts the rest,

@@ -28,6 +28,9 @@ x-django-env: &django-env
   ENV_NAME: ${ENV_NAME:-production}
   STACK: ${STACK:-AWS}
   DEPLOY_PLATFORM: ${DEPLOY_PLATFORM:-aws}
+  # Required by foundry/settings.py since the manufapp.io client-sdk (1.48.x) - KeyError at import otherwise.
+  AWS_ACCOUNT_ID: ${AWS_ACCOUNT_ID:-002429227764}
+  AWS_REGION: ${AWS_REGION:-ap-south-1}
   # Uploaded files (DMS documents, attachments) when STACK != AWS. Fixed in-container path,
   # always backed by the host folder HOST_STORAGE_DIR (see *app-volumes) - never set this to
   # a host path in .env.server: anything not under a mounted volume is lost when the
@@ -118,11 +121,13 @@ services:
         condition: service_healthy
     # ASGI (uvicorn), not gunicorn/WSGI - foundry/asgi.py wires up Django Channels for
     # websockets (core/routing.py); gunicorn would silently drop websocket support.
+    # --workers: 2x CPU cores. Prevents a single slow request (e.g. a large
+    # reconcile or unbounded list) from blocking all other concurrent requests.
     command:
       [
         "sh",
         "-c",
-        "python manage.py migrate && uvicorn foundry.asgi:application --host 0.0.0.0 --port 8000 --workers ${DJANGO_WORKERS:-4}",
+        "python manage.py migrate && uvicorn foundry.asgi:application --host 0.0.0.0 --port 8000 --workers ${DJANGO_WORKERS:-8}",
       ]
     # Lets celery/celery-beat wait for migrate to actually finish - on a fresh DB, celery-beat
     # connecting before django_celery_beat's tables exist crashes once (self-heals via

@@ -1,0 +1,192 @@
+name: manufapp
+
+# Runs pulled images (never builds) - django, celery, celery-beat, redis, and react, all
+# pulled from AWS ECR. No Postgres service here - the target server already has it
+# installed on bare metal; point DB_HOST at wherever that is (host.docker.internal by
+# default, via the extra_hosts entries below).
+#
+# One-time prerequisite on that Postgres, before the first `up` - a fresh install doesn't
+# have this extension, and one migration (core.0002_auto_20260625_0555) needs it for a GIN
+# trigram index. Without it migrate fails with: operator class "gin_trgm_ops" does not exist.
+#   psql -U <DB_USER> -d <DB_NAME> -c "CREATE EXTENSION IF NOT EXISTS pg_trgm;"
+#
+# Usage:
+#   cp .env.server.example .env.server   # then fill in real values, never commit it
+#   aws ecr get-login-password --region ${AWS_REGION:-ap-south-1} | \
+#     docker login --username AWS --password-stdin ${AWS_ACCOUNT_ID:-002429227764}.dkr.ecr.${AWS_REGION:-ap-south-1}.amazonaws.com
+#   docker compose --env-file .env.server -f docker-compose.server.yml pull
+#   docker compose --env-file .env.server -f docker-compose.server.yml up -d
+
+x-django-image: &django-image
+  # No default that matters in practice - IMAGE_TAG_BE is enforced as mandatory by
+  # manufapp.sh's start/restart (the only commands that actually pull/run this image);
+  # `latest` here is just a parseable placeholder so stop/status/logs (which also
+  # interpolate this file but never pull) don't need it set.
+  image: ${AWS_ACCOUNT_ID:-002429227764}.dkr.ecr.${AWS_REGION:-ap-south-1}.amazonaws.com/foundry.django:${IMAGE_TAG_BE:-latest}
+
+x-django-env: &django-env
+  ENV_NAME: ${ENV_NAME:-production}
+  STACK: ${STACK:-AWS}
+  DEPLOY_PLATFORM: ${DEPLOY_PLATFORM:-aws}
+  # Uploaded files (DMS documents, attachments) when STACK != AWS. Fixed in-container path,
+  # always backed by the host folder HOST_STORAGE_DIR (see *app-volumes) - never set this to
+  # a host path in .env.server: anything not under a mounted volume is lost when the
+  # container is recreated.
+  STORAGE_ROOT: /data/foundry
+  DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY}
+  DB_HOST: ${DB_HOST:-host.docker.internal}
+  DB_NAME: ${DB_NAME:-manufapp}
+  DB_USER: ${DB_USER:-caretaker}
+  DB_PASSWORD: ${DB_PASSWORD}
+  DB_PORT: ${DB_PORT:-5432}
+  # This server's id in Firestore platform_versions (e.g. ambrane, atc) - the in-app App
+  # Versions drawer reads it, and manufapp.sh records deploys under it.
+  SERVER_NAME: ${SERVER_NAME:-}
+  # AI agents service endpoints - blank falls back to foundry/settings.py defaults.
+  AI_API_URL: ${AI_API_URL:-}
+  AI_WS_URL: ${AI_WS_URL:-}
+  # Hub <-> spoke sync (core/sync). Blank = sync inactive.
+  SYNC_ENABLED: ${SYNC_ENABLED:-}
+  SYNC_HUB_DOMAIN: ${SYNC_HUB_DOMAIN:-}
+  SYNC_SELF_DOMAIN: ${SYNC_SELF_DOMAIN:-}
+  SYNC_PEER_URLS: ${SYNC_PEER_URLS:-}
+  CELERY_BROKER_URL: redis://redis:6379/0
+  CELERY_RESULT_BACKEND: redis://redis:6379/0
+  PYTHONUNBUFFERED: 1
+  # Explicit keys still win if set (boto3's credential chain checks env vars before the
+  # shared credentials file) - leave blank to fall back to the host's `aws configure`
+  # profile, mounted read-only below via *aws-creds-volume.
+  # AWS_PROFILE is intentionally absent here. When the env var is not set at all,
+  # botocore treats the profile as "not explicitly requested" and silently returns {}
+  # on a missing config file rather than raising ProfileNotFound. If you need profile-
+  # based auth (not using explicit keys above), set AWS_PROFILE=default in .env.server.
+  # STACK=CUSTOM deployments should not set AWS_PROFILE.
+  AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+  AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+  AWS_DEFAULT_REGION: ${AWS_REGION:-ap-south-1}
+  AWS_SHARED_CREDENTIALS_FILE: /aws-creds/credentials
+  AWS_CONFIG_FILE: /aws-creds/config
+
+# The host's ~/.aws (populated by `./manufapp.sh setup`'s `aws configure` step) mounted
+# read-only, so boto3 in the container can use that profile without AWS_ACCESS_KEY_ID/
+# AWS_SECRET_ACCESS_KEY ever needing to live in .env.server. AWS_SHARED_CREDENTIALS_FILE/
+# AWS_CONFIG_FILE above point at the mounted path explicitly, since the container's HOME
+# won't match the host's and boto3 otherwise looks under $HOME/.aws.
+x-aws-creds-volume: &aws-creds-volume
+  - ${HOME}/.aws:/aws-creds:ro
+
+# Volumes for django/celery/celery-beat: the AWS creds above plus the host folder that holds
+# uploaded files (STORAGE_ROOT=/data/foundry in the container). Files live on the host, so
+# they survive container recreation and can be backed up from HOST_STORAGE_DIR directly.
+x-app-volumes: &app-volumes
+  - ${HOME}/.aws:/aws-creds:ro
+  - ${HOST_STORAGE_DIR:-${HOME}/foundry-storage}:/data/foundry
+
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: manufapp-redis
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    volumes:
+      - redis_data:/data
+
+  django:
+    <<: *django-image
+    container_name: manufapp-django
+    restart: unless-stopped
+    environment:
+      <<: *django-env
+    volumes: *app-volumes
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "8000:8000"
+    depends_on:
+      redis:
+        condition: service_healthy
+    # ASGI (uvicorn), not gunicorn/WSGI - foundry/asgi.py wires up Django Channels for
+    # websockets (core/routing.py); gunicorn would silently drop websocket support.
+    command:
+      [
+        "sh",
+        "-c",
+        "python manage.py migrate && uvicorn foundry.asgi:application --host 0.0.0.0 --port 8000",
+      ]
+    # Lets celery/celery-beat wait for migrate to actually finish - on a fresh DB, celery-beat
+    # connecting before django_celery_beat's tables exist crashes once (self-heals via
+    # restart: unless-stopped, but this avoids the race and the noisy log entirely).
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/')"]
+      interval: 5s
+      timeout: 5s
+      # Migrations run against a non-empty local Postgres and can take 10+ minutes; a short
+      # grace window here made compose give up on django (and skip celery/celery-beat) while
+      # migrate was still applying.
+      retries: 360
+      start_period: 15s
+
+  celery:
+    <<: *django-image
+    container_name: manufapp-celery
+    restart: unless-stopped
+    environment:
+      <<: *django-env
+    volumes: *app-volumes
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      redis:
+        condition: service_healthy
+      django:
+        condition: service_healthy
+    command: ["celery", "-A", "foundry", "worker", "-l", "info"]
+
+  celery-beat:
+    <<: *django-image
+    container_name: manufapp-celery-beat
+    restart: unless-stopped
+    environment:
+      <<: *django-env
+    volumes: *app-volumes
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      redis:
+        condition: service_healthy
+      django:
+        condition: service_healthy
+    command: ["celery", "-A", "foundry", "beat", "-l", "info", "--scheduler", "django_celery_beat.schedulers:DatabaseScheduler"]
+
+  react:
+    # Same reasoning as IMAGE_TAG_BE above - mandatory-ness is enforced by manufapp.sh.
+    image: ${AWS_ACCOUNT_ID:-002429227764}.dkr.ecr.${AWS_REGION:-ap-south-1}.amazonaws.com/foundry.react:${IMAGE_TAG_FE:-latest}
+    container_name: manufapp-react
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      NEXT_TELEMETRY_DISABLED: "1"
+    ports:
+      - "3000:3000"
+    depends_on:
+      - django
+    command: ["node", "server.js"]
+
+  nginx:
+    image: nginx:alpine
+    container_name: manufapp-nginx
+    restart: unless-stopped
+    ports:
+      - "${NGINX_PORT:-80}:80"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      - react
+      - django
+
+volumes:
+  redis_data:

@@ -45,6 +45,18 @@ x-django-env: &django-env
   # AI agents service endpoints - blank falls back to foundry/settings.py defaults.
   AI_API_URL: ${AI_API_URL:-}
   AI_WS_URL: ${AI_WS_URL:-}
+  # Central agents service tenant auth (core/utils/central_auth.py).
+  TENANT_ID: ${TENANT_ID:-}
+  TENANT_KID: ${TENANT_KID:-k1}
+  TENANT_PRIVATE_KEY: ${TENANT_PRIVATE_KEY:-}
+  PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-}
+  CENTRAL_PUBLIC_KEYS: ${CENTRAL_PUBLIC_KEYS:-}
+  LEGACY_INTERNAL_KEY_ENABLED: ${LEGACY_INTERNAL_KEY_ENABLED:-1}
+  # Hub <-> spoke sync (core/sync). Blank = sync inactive.
+  SYNC_ENABLED: ${SYNC_ENABLED:-}
+  SYNC_HUB_DOMAIN: ${SYNC_HUB_DOMAIN:-}
+  SYNC_SELF_DOMAIN: ${SYNC_SELF_DOMAIN:-}
+  SYNC_PEER_URLS: ${SYNC_PEER_URLS:-}
   CELERY_BROKER_URL: redis://redis:6379/0
   CELERY_RESULT_BACKEND: redis://redis:6379/0
   PYTHONUNBUFFERED: 1
@@ -110,7 +122,7 @@ services:
       [
         "sh",
         "-c",
-        "python manage.py migrate && uvicorn foundry.asgi:application --host 0.0.0.0 --port 8000",
+        "python manage.py migrate && uvicorn foundry.asgi:application --host 0.0.0.0 --port 8000 --workers ${DJANGO_WORKERS:-4}",
       ]
     # Lets celery/celery-beat wait for migrate to actually finish - on a fresh DB, celery-beat
     # connecting before django_celery_beat's tables exist crashes once (self-heals via

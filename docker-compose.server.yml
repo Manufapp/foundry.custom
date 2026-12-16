@@ -109,11 +109,13 @@ services:
         condition: service_healthy
     # ASGI (uvicorn), not gunicorn/WSGI - foundry/asgi.py wires up Django Channels for
     # websockets (core/routing.py); gunicorn would silently drop websocket support.
+    # --workers: one worker per CPU core. Prevents a single slow request (e.g. a large
+    # reconcile or unbounded list) from blocking all other concurrent requests.
     command:
       [
         "sh",
         "-c",
-        "python manage.py migrate && uvicorn foundry.asgi:application --host 0.0.0.0 --port 8000",
+        "python manage.py migrate && uvicorn foundry.asgi:application --host 0.0.0.0 --port 8000 --workers 4",
       ]
     # Lets celery/celery-beat wait for migrate to actually finish - on a fresh DB, celery-beat
     # connecting before django_celery_beat's tables exist crashes once (self-heals via

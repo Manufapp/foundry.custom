@@ -3,15 +3,20 @@
 # for customers with mode 'compose' (see Jenkinsfile) and runs it over SSH.
 #
 # A pull + `compose up -d` of the given image tags that differs from `manufapp.sh start` in
-# three ways:
-#   - It needs no AWS credentials on the box. Jenkins has already run `docker login`
-#     against ECR with its own role and passed only the short-lived token.
+# four ways:
+#   - It needs no cloud credentials on the box. Jenkins has already run `docker login`
+#     against GCP Artifact Registry with a short-lived, pull-only token and passed it over stdin.
+#   - Images come from $IMAGE_REGISTRY (default: the GCP Artifact Registry `foundry` repo). The
+#     image references are pinned in a generated compose override, so a box whose own
+#     docker-compose.server.yml still names the old ECR registry needs no edit.
 #   - It never touches Postgres config. manufapp.sh's ensure_local_postgres rewrites
 #     listen_addresses to 'localhost,<docker0 ip>', and Postgres then fails to bind at
 #     boot before docker0 is up (Ravin outage, 2026-12-03).
 #   - It never runs `down`. Only containers whose image changed are recreated.
 #
-# Usage: deploy_compose.sh <app dir> <fe tag> <be tag>
+# Usage: deploy_compose.sh <app dir> <fe tag|-> <be tag|->
+#   A tag of '-' keeps the image that is running now for that side (it is not pulled or recreated).
+#   IMAGE_REGISTRY=<host/project/repo> overrides the registry.
 set -euo pipefail
 
 if [ $# -ne 3 ]; then
@@ -19,17 +24,56 @@ if [ $# -ne 3 ]; then
   exit 1
 fi
 APP_DIR=$1
-export IMAGE_TAG_FE=$2
-export IMAGE_TAG_BE=$3
+FE_ARG=$2
+BE_ARG=$3
+REGISTRY=${IMAGE_REGISTRY:-asia-south1-docker.pkg.dev/manufapp-dd89d/foundry}
 
 cd "$APP_DIR"
 ENV_FILE=.env.server
-# Image tags running now, for the automatic rollback below.
-PREV_BE=$(docker inspect -f '{{.Config.Image}}' manufapp-django 2>/dev/null | sed 's/.*://' || true)
-PREV_FE=$(docker inspect -f '{{.Config.Image}}' manufapp-react 2>/dev/null | sed 's/.*://' || true)
-echo "==> Currently running BE=${PREV_BE:-none} FE=${PREV_FE:-none}"
-COMPOSE=(docker compose --env-file "$ENV_FILE" -f docker-compose.server.yml)
+# Full image references running now (registry included, so they may live in a different registry than
+# $REGISTRY, e.g. ECR before the move). Used for '-' (keep) and for the automatic rollback below.
+PREV_BE_IMG=$(docker inspect -f '{{.Config.Image}}' manufapp-django 2>/dev/null || true)
+PREV_FE_IMG=$(docker inspect -f '{{.Config.Image}}' manufapp-react 2>/dev/null || true)
+echo "==> Currently running BE=${PREV_BE_IMG:-none} FE=${PREV_FE_IMG:-none}"
 [ -f "$ENV_FILE" ] || { echo "Missing $APP_DIR/$ENV_FILE" >&2; exit 1; }
+
+# '-' keeps what runs now. Otherwise the image is <registry>/foundry.<app>:<tag>.
+NEW_BE=0; NEW_FE=0
+if [ "$BE_ARG" = "-" ]; then
+  [ -n "$PREV_BE_IMG" ] || { echo "BE tag '-' but no manufapp-django container is running" >&2; exit 1; }
+  BE_IMG=$PREV_BE_IMG
+else
+  BE_IMG="$REGISTRY/foundry.django:$BE_ARG"; NEW_BE=1
+fi
+if [ "$FE_ARG" = "-" ]; then
+  [ -n "$PREV_FE_IMG" ] || { echo "FE tag '-' but no manufapp-react container is running" >&2; exit 1; }
+  FE_IMG=$PREV_FE_IMG
+else
+  FE_IMG="$REGISTRY/foundry.react:$FE_ARG"; NEW_FE=1
+fi
+IMAGE_TAG_BE=${BE_IMG##*:}
+IMAGE_TAG_FE=${FE_IMG##*:}
+export IMAGE_TAG_BE IMAGE_TAG_FE
+
+# Pin the exact images in a compose override, so the box's own compose file (which may still name ECR)
+# never decides where images come from. django/celery/celery-beat share the backend image.
+write_images_override() {  # <file> <be image> <fe image>
+  cat > "$1" <<YAML
+services:
+  django:
+    image: $2
+  celery:
+    image: $2
+  celery-beat:
+    image: $2
+  react:
+    image: $3
+YAML
+}
+OVERRIDE=$(mktemp /tmp/manufapp_images.XXXXXX.yml)
+trap 'rm -f "$OVERRIDE" "${ROLLBACK_OVERRIDE:-}"' EXIT
+write_images_override "$OVERRIDE" "$BE_IMG" "$FE_IMG"
+COMPOSE=(docker compose --env-file "$ENV_FILE" -f docker-compose.server.yml -f "$OVERRIDE")
 
 get_env() {
   local val
@@ -44,7 +88,7 @@ case "$DB_HOST" in
   host.docker.internal|localhost|127.0.0.1)
     BACKUP_DIR="$HOME/backups"
     mkdir -p "$BACKUP_DIR"
-    dump="$BACKUP_DIR/pre_deploy_${IMAGE_TAG_BE}_$(date +%Y%m%d_%H%M%S).dump"
+    dump="$BACKUP_DIR/pre_deploy_${IMAGE_TAG_BE//[^A-Za-z0-9._-]/_}_$(date +%Y%m%d_%H%M%S).dump"
     echo "==> Backing up DB to $dump"
     PGPASSWORD=$(get_env DB_PASSWORD "") pg_dump -h 127.0.0.1 -p "$(get_env DB_PORT 5432)" \
       -U "$(get_env DB_USER caretaker)" -Fc -f "$dump" "$(get_env DB_NAME manufapp)"
@@ -60,8 +104,15 @@ esac
 
 # 2. Pull only our images. nginx:alpine / redis:7-alpine stay at whatever the box already
 #    runs, so a deploy never silently upgrades them.
-echo "==> Pulling FE=$IMAGE_TAG_FE BE=$IMAGE_TAG_BE"
-"${COMPOSE[@]}" pull django celery celery-beat react </dev/null
+PULL=()
+[ "$NEW_BE" = 1 ] && PULL+=(django celery celery-beat)
+[ "$NEW_FE" = 1 ] && PULL+=(react)
+if [ "${#PULL[@]}" -gt 0 ]; then
+  echo "==> Pulling FE=$FE_IMG BE=$BE_IMG"
+  "${COMPOSE[@]}" pull "${PULL[@]}" </dev/null
+else
+  echo "==> Nothing to pull (FE and BE both kept)"
+fi
 
 # Pre-flight in a throwaway container: settings import, DB connection, pending migrations.
 # Catches a missing env var or a broken image before the live django is touched.
@@ -75,13 +126,16 @@ echo "   pending core migrations: $(grep -c '\[ \]' /tmp/manufapp_preflight.log 
 
 # On any failure after this point, put the previous images back so the site comes up again.
 rollback() {
-  if [ -z "$PREV_BE" ] || [ -z "$PREV_FE" ]; then
-    echo "!! No previous image tags recorded - not rolling back." >&2
+  if [ -z "$PREV_BE_IMG" ] || [ -z "$PREV_FE_IMG" ]; then
+    echo "!! No previous images recorded - not rolling back." >&2
     return
   fi
-  echo "!! Rolling back to BE=$PREV_BE FE=$PREV_FE" >&2
+  echo "!! Rolling back to BE=$PREV_BE_IMG FE=$PREV_FE_IMG" >&2
   echo "!! Migrations of the new version may already have run; the pre-deploy dump is ${dump:-not taken}." >&2
-  IMAGE_TAG_BE=$PREV_BE IMAGE_TAG_FE=$PREV_FE "${COMPOSE[@]}" up -d </dev/null || true
+  # Full previous references, so this works even when they came from a different registry (e.g. ECR).
+  ROLLBACK_OVERRIDE=$(mktemp /tmp/manufapp_images_rb.XXXXXX.yml)
+  write_images_override "$ROLLBACK_OVERRIDE" "$PREV_BE_IMG" "$PREV_FE_IMG"
+  docker compose --env-file "$ENV_FILE" -f docker-compose.server.yml -f "$ROLLBACK_OVERRIDE" up -d </dev/null || true
   docker restart manufapp-nginx >/dev/null || true
 }
 
@@ -133,7 +187,7 @@ if [ "$code" != 200 ]; then
   rollback
   exit 1
 fi
-echo "==> Deployed FE=$IMAGE_TAG_FE BE=$IMAGE_TAG_BE (api/echo 200)"
+echo "==> Deployed FE=$FE_IMG BE=$BE_IMG (api/echo 200)"
 
 # 6. Record versions for the infra versions page (no-op when SERVER_NAME is unset).
 ./manufapp.sh record-version </dev/null || true

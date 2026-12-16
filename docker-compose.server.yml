@@ -1,7 +1,7 @@
 name: manufapp
 
 # Runs pulled images (never builds) - django, celery, celery-beat, redis, and react, all
-# pulled from AWS ECR. No Postgres service here - the target server already has it
+# pulled from GCP Artifact Registry (IMAGE_REGISTRY). No Postgres service here - the target server already has it
 # installed on bare metal; point DB_HOST at wherever that is (host.docker.internal by
 # default, via the extra_hosts entries below).
 #
@@ -12,8 +12,8 @@ name: manufapp
 #
 # Usage:
 #   cp .env.server.example .env.server   # then fill in real values, never commit it
-#   aws ecr get-login-password --region ${AWS_REGION:-ap-south-1} | \
-#     docker login --username AWS --password-stdin ${AWS_ACCOUNT_ID:-002429227764}.dkr.ecr.${AWS_REGION:-ap-south-1}.amazonaws.com
+#   # pull-only service-account key (see README, "Image registry"):
+#   cat sa-key.json | docker login -u _json_key --password-stdin asia-south1-docker.pkg.dev
 #   docker compose --env-file .env.server -f docker-compose.server.yml pull
 #   docker compose --env-file .env.server -f docker-compose.server.yml up -d
 
@@ -22,7 +22,7 @@ x-django-image: &django-image
   # manufapp.sh's start/restart (the only commands that actually pull/run this image);
   # `latest` here is just a parseable placeholder so stop/status/logs (which also
   # interpolate this file but never pull) don't need it set.
-  image: ${AWS_ACCOUNT_ID:-002429227764}.dkr.ecr.${AWS_REGION:-ap-south-1}.amazonaws.com/foundry.django:${IMAGE_TAG_BE:-latest}
+  image: ${IMAGE_REGISTRY:-asia-south1-docker.pkg.dev/manufapp-dd89d/foundry}/foundry.django:${IMAGE_TAG_BE:-latest}
 
 x-django-env: &django-env
   ENV_NAME: ${ENV_NAME:-production}
@@ -164,7 +164,7 @@ services:
 
   react:
     # Same reasoning as IMAGE_TAG_BE above - mandatory-ness is enforced by manufapp.sh.
-    image: ${AWS_ACCOUNT_ID:-002429227764}.dkr.ecr.${AWS_REGION:-ap-south-1}.amazonaws.com/foundry.react:${IMAGE_TAG_FE:-latest}
+    image: ${IMAGE_REGISTRY:-asia-south1-docker.pkg.dev/manufapp-dd89d/foundry}/foundry.react:${IMAGE_TAG_FE:-latest}
     container_name: manufapp-react
     restart: unless-stopped
     environment:

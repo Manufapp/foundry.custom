@@ -4,7 +4,7 @@
 #
 # Usage:
 #   ./manufapp.sh setup     # Ubuntu only - install/configure Docker, AWS CLI v2 + credentials, Postgres
-#   IMAGE_TAG_FE=1.39.0 IMAGE_TAG_BE=v1.39.0 ./manufapp.sh start     # aws ecr login, pull those image tags, up -d
+#   IMAGE_TAG_FE=1.39.0 IMAGE_TAG_BE=v1.39.0 ./manufapp.sh start     # registry login, pull those image tags, up -d
 #   ./manufapp.sh stop      # down
 #   IMAGE_TAG_FE=1.39.0 IMAGE_TAG_BE=v1.39.0 ./manufapp.sh restart   # full stop + start (requires both tags)
 #   ./manufapp.sh restart react [django] [celery] [celery-beat] [nginx] [redis]
@@ -120,7 +120,7 @@ if [ "$cmd" = "setup" ]; then
   if aws sts get-caller-identity >/dev/null 2>&1; then
     echo "aws credentials already configured, skipping."
   else
-    echo "Configuring AWS credentials (needed for ECR pull access)..."
+    echo "Configuring AWS credentials (needed for S3 access, if this environment uses it)..."
     aws configure
   fi
 
@@ -265,6 +265,24 @@ if [ ! -f "$ENV_FILE" ]; then
 fi
 
 COMPOSE=(docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE")
+
+# Log docker in to the image registry (GCP Artifact Registry). The box needs NO cloud login of its own when
+# Jenkins deploys (deploy_compose.sh); this is only for running start/restart by hand on the box. Give it a
+# pull-only service-account key via ARTIFACT_REGISTRY_KEY_FILE (path to the JSON key), or have gcloud logged in.
+registry_login() {
+  local reg host
+  reg=$(get_env IMAGE_REGISTRY "${IMAGE_REGISTRY:-asia-south1-docker.pkg.dev/manufapp-dd89d/foundry}")
+  host=${reg%%/*}
+  if [ -n "${ARTIFACT_REGISTRY_KEY_FILE:-}" ] && [ -r "$ARTIFACT_REGISTRY_KEY_FILE" ]; then
+    docker login -u _json_key --password-stdin "$host" < "$ARTIFACT_REGISTRY_KEY_FILE"
+  elif command -v gcloud >/dev/null 2>&1 && gcloud auth print-access-token >/dev/null 2>&1; then
+    gcloud auth print-access-token | docker login -u oauth2accesstoken --password-stdin "$host"
+  else
+    echo "Cannot log in to $host: set ARTIFACT_REGISTRY_KEY_FILE to a pull-only service-account JSON key," >&2
+    echo "or log gcloud in. (Jenkins deploys do not need this.)" >&2
+    exit 1
+  fi
+}
 
 AWS_REGION=$(get_env AWS_REGION ap-south-1)
 AWS_ACCOUNT_ID=$(get_env AWS_ACCOUNT_ID 002429227764)
@@ -488,8 +506,7 @@ case "$cmd" in
     fi
     load_aws_env
     ensure_local_postgres
-    aws ecr get-login-password --region "${AWS_REGION:-ap-south-1}" --profile build \
-      | docker login --username AWS --password-stdin "${AWS_ACCOUNT_ID:-002429227764}.dkr.ecr.${AWS_REGION:-ap-south-1}.amazonaws.com"
+    registry_login
     "${COMPOSE[@]}" pull
     "${COMPOSE[@]}" up -d
     "${COMPOSE[@]}" ps
@@ -524,7 +541,7 @@ case "$cmd" in
       esac
     done
 
-    # Determine whether we need an ECR pull for any of the requested services.
+    # Determine whether we need a registry pull for any of the requested services.
     need_pull_fe=0
     need_pull_be=0
     for svc in "$@"; do
@@ -535,8 +552,7 @@ case "$cmd" in
 
     if [ "$need_pull_fe" = "1" ] || [ "$need_pull_be" = "1" ]; then
       load_aws_env
-      aws ecr get-login-password --region "${AWS_REGION:-ap-south-1}" \
-        | docker login --username AWS --password-stdin "${AWS_ACCOUNT_ID:-002429227764}.dkr.ecr.${AWS_REGION:-ap-south-1}.amazonaws.com"
+      registry_login
     fi
 
     for svc in "$@"; do

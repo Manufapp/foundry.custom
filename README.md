@@ -9,10 +9,10 @@ containerized — it's expected to already be running on the host's bare metal.
 | Service | Image | Notes |
 |---|---|---|
 | `nginx` | `nginx:alpine` | Single entry point on `:80`. Routes `/api/*` and `/ws/*` to django, everything else to react — see [Why nginx](#why-nginx) below. |
-| `react` | `foundry.react` (ECR) | Next.js frontend, `npm start`, port `3000` (also exposed directly for debugging). |
-| `django` | `foundry.django` (ECR) | ASGI via `uvicorn` (needed for Django Channels websockets — gunicorn would silently drop them), port `8000` (also exposed directly). Runs `manage.py migrate` before starting. |
-| `celery` | `foundry.django` (ECR) | Worker, waits for `django` to be healthy (migrations applied) before starting. |
-| `celery-beat` | `foundry.django` (ECR) | Scheduler (`django_celery_beat.schedulers:DatabaseScheduler`), same wait. |
+| `react` | `foundry.react` (Artifact Registry) | Next.js frontend, `npm start`, port `3000` (also exposed directly for debugging). |
+| `django` | `foundry.django` (Artifact Registry) | ASGI via `uvicorn` (needed for Django Channels websockets — gunicorn would silently drop them), port `8000` (also exposed directly). Runs `manage.py migrate` before starting. |
+| `celery` | `foundry.django` (Artifact Registry) | Worker, waits for `django` to be healthy (migrations applied) before starting. |
+| `celery-beat` | `foundry.django` (Artifact Registry) | Scheduler (`django_celery_beat.schedulers:DatabaseScheduler`), same wait. |
 | `redis` | `redis:7-alpine` | Celery broker/result backend. |
 
 ## Getting the code onto a server
@@ -43,7 +43,7 @@ git clone https://github.com/Manufapp/foundry.custom.git
 ## Prerequisites
 
 1. **Docker + Docker Compose** on the target host.
-2. **AWS CLI configured** with ECR pull access (`aws sts get-caller-identity` should work) — needed to `docker login` to ECR before pulling images.
+2. **Image registry access** — Jenkins deploys log the box in for you. For manual `start`/`restart` on the box, set `ARTIFACT_REGISTRY_KEY_FILE` to a pull-only service-account JSON key (see *Image registry* below) or have `gcloud` logged in.
 3. **PostgreSQL already running on the host**, reachable from containers via
    `host.docker.internal` (wired up via `extra_hosts: host-gateway` in the compose
    file — no extra config needed on modern Docker), with the `DB_NAME`/`DB_USER`
@@ -88,7 +88,8 @@ Key variables in `.env.server`:
 
 | Variable | Purpose |
 |---|---|
-| `AWS_ACCOUNT_ID`, `AWS_REGION` | ECR account/region images are pulled from. |
+| `IMAGE_REGISTRY` | Registry images are pulled from. Default `asia-south1-docker.pkg.dev/manufapp-dd89d/foundry` (GCP Artifact Registry). |
+| `AWS_ACCOUNT_ID`, `AWS_REGION` | No longer used for images; still read by the app/S3 settings. |
 | `ENV_NAME` | `local` \| `dev` \| `production` — controls Django settings branching (`foundry/settings.py`). **This matters a lot here — see the warning below.** |
 | `DJANGO_SECRET_KEY` | Must match what the image was built expecting. |
 | `DB_HOST`/`DB_NAME`/`DB_USER`/`DB_PASSWORD`/`DB_PORT` | Bare-metal Postgres connection info. |
@@ -239,8 +240,7 @@ Each of steps 2 and 3 requires literally typing `yes` at its prompt — anything
 ### Equivalent raw docker compose commands
 
 ```bash
-aws ecr get-login-password --region ${AWS_REGION:-ap-south-1} | \
-  docker login --username AWS --password-stdin ${AWS_ACCOUNT_ID:-002429227764}.dkr.ecr.${AWS_REGION:-ap-south-1}.amazonaws.com
+cat sa-key.json | docker login -u _json_key --password-stdin asia-south1-docker.pkg.dev   # pull-only service-account key
 
 export IMAGE_TAG_FE=1.39.0 IMAGE_TAG_BE=v1.39.0   # required - not read from .env.server
 docker compose --env-file .env.server -f docker-compose.server.yml pull
@@ -258,14 +258,24 @@ credential (`onprem-<customer>-ssh`), and the customer's firewall has to allow S
 Jenkins IP **34.180.44.239**. A customer runs in one of two modes, set in `CUSTOMERS` in the
 `Jenkinsfile`:
 
-- **manufapp** (default): `./manufapp.sh stop` then `start` on the box. The box logs in to
-  ECR with its own AWS credentials.
-- **compose** (used for Ravin, ATC and Ambrane): Jenkins gets an ECR token with its own AWS role, runs
-  `docker login` on the box, then runs [`deploy_compose.sh`](deploy_compose.sh) there. That
-  script dumps the DB to `~/backups/pre_deploy_<be>_<ts>.dump` (keeps the 10 newest), pulls
-  only the app images, starts django and waits until it is healthy, then starts the rest,
-  restarts nginx and checks `/api/echo`. It never runs `down`, needs no AWS key on the box
+- **manufapp**: `./manufapp.sh stop` then `start` on the box. The box has to log in to the
+  registry itself (`ARTIFACT_REGISTRY_KEY_FILE`), and `stop` leaves the site down if that fails, so
+  it is no longer used for any customer.
+- **compose** (all customers): Jenkins mints a short-lived, pull-only Artifact Registry token, runs
+  `docker login` on the box over stdin, then runs [`deploy_compose.sh`](deploy_compose.sh) there. That
+  script dumps the DB to `~/backups/pre_deploy_<be>_<ts>.dump` (keeps the 10 newest), pins the images in a
+  compose override (so a box whose own compose file still names ECR needs no edit), pulls only the
+  app images, starts django and waits until it is healthy, then starts the rest, restarts nginx and checks
+  `/api/echo`. Pass `-` instead of a tag to keep the running image of that side. It rolls back to the
+  full previous image references on failure, never runs `down`, needs no cloud credentials on the box
   and never touches the Postgres config.
+
+### Image registry
+
+Images live in GCP Artifact Registry, `asia-south1-docker.pkg.dev/manufapp-dd89d/foundry/foundry.django` and
+`.../foundry.react`, tagged `v<version>` (plus `git-<sha>`). Boxes only ever need pull access: use a
+dedicated service account with `roles/artifactregistry.reader` on that repository, never a deploy/editor
+identity, because whatever token or key reaches a customer box is readable by the customer.
 
 To add a customer: create the key pair, put the public key in the box user's
 `~/.ssh/authorized_keys`, add the private key to Jenkins as an "SSH Username with private key"

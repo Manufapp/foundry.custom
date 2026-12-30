@@ -109,6 +109,12 @@ services:
     <<: *django-image
     container_name: manufapp-django
     restart: unless-stopped
+    # The default soft limit is 1024; leaked Redis connections can exhaust it, and every request
+    # then fails with "Too many open files" (ATC, 2026-12-29).
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
     environment:
       <<: *django-env
     volumes: *app-volumes

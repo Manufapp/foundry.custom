@@ -13,11 +13,12 @@
 // whose IDs are listed in CUSTOMERS below.
 
 def CUSTOMERS = [
-    // ATC / Alisha (atc.manuf.app, via CloudFront to :8521). Compose mode: the box's AWS key
+    // ATC / Alisha (atc.manuf.app, via CloudFront to :8521). SSH is on :8521 too: sslh on the
+    // box shares the port with the website, and :22 is closed. Compose mode: the box's AWS key
     // belongs to the old account (deleted 2026-11-28), so it cannot log in to ECR itself, and
     // manufapp.sh start needs a sudo password and rewrites the Postgres listen_addresses.
     atc: [
-        host: '14.96.50.30', port: '22', user: 'linux', dir: '~/foundry.custom',
+        host: '14.96.50.30', port: '8521', user: 'linux', dir: '~/foundry.custom',
         credId: 'onprem-atc-ssh',
         mode: 'compose', ecrAccount: '764832317227', ecrProfile: 'qa'
     ],
